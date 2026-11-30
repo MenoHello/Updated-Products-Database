@@ -1,0 +1,305 @@
+name: Update Amazon symptom product prices
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Maximum products to check (5 for first test; 0 means all)"
+        required: true
+        default: "5"
+        type: string
+      dry_run:
+        description: "Preview only; do not write changes to Google Sheets"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  update-amazon-prices:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check Amazon products and update Google Sheets
+        env:
+          AMAZON_CREDENTIAL_ID: ${{ secrets.AMAZON_CREDENTIAL_ID }}
+          AMAZON_CREDENTIAL_SECRET: ${{ secrets.AMAZON_CREDENTIAL_SECRET }}
+          AMAZON_CREDENTIAL_VERSION: ${{ secrets.AMAZON_CREDENTIAL_VERSION }}
+          AMAZON_PARTNER_TAG: menohello-20
+          GOOGLE_SHEETS_WEB_APP_URL: ${{ secrets.GOOGLE_SHEETS_WEB_APP_URL }}
+          GOOGLE_SHEETS_WEB_APP_SECRET: ${{ secrets.GOOGLE_SHEETS_WEB_APP_SECRET }}
+          PRODUCT_LIMIT: ${{ inputs.limit }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python - <<'PY'
+          import csv
+          import io
+          import json
+          import os
+          import re
+          import time
+          import urllib.parse
+          import urllib.request
+
+          SHEET_ID = "1a3tUL0Te-nzVrraDE3WetntJpdITpoDO7V4nFV6jr6I"
+          PARTNER_TAG = os.environ["AMAZON_PARTNER_TAG"]
+          MARKETPLACE = "www.amazon.com"
+          DRY_RUN = os.environ.get("DRY_RUN", "true").lower() == "true"
+          LIMIT = int(os.environ.get("PRODUCT_LIMIT", "5"))
+
+          required = ["AMAZON_CREDENTIAL_ID", "AMAZON_CREDENTIAL_SECRET", "AMAZON_CREDENTIAL_VERSION"]
+          missing = [name for name in required if not os.environ.get(name)]
+          if missing:
+              raise SystemExit("Missing Amazon GitHub Actions secrets: " + ", ".join(missing))
+
+          version = os.environ["AMAZON_CREDENTIAL_VERSION"].strip()
+          token_urls = {
+              "3.1": "https://api.amazon.com/auth/o2/token",
+              "3.2": "https://api.amazon.co.uk/auth/o2/token",
+              "3.3": "https://api.amazon.co.jp/auth/o2/token",
+          }
+          if version not in token_urls:
+              raise SystemExit("Unrecognized AMAZON_CREDENTIAL_VERSION. Expected 3.1, 3.2, or 3.3.")
+
+          def request_json(url, payload=None, headers=None, method=None):
+              data = None if payload is None else json.dumps(payload).encode("utf-8")
+              request_headers = {"User-Agent": "MenoHello-Symptom-Products-Price-Updater/1.0"}
+              if data is not None:
+                  request_headers["Content-Type"] = "application/json"
+              if headers:
+                  request_headers.update(headers)
+              req = urllib.request.Request(url, data=data, headers=request_headers, method=method)
+              with urllib.request.urlopen(req, timeout=35) as response:
+                  raw = response.read().decode("utf-8")
+                  return json.loads(raw) if raw else {}
+
+          def get_access_token():
+              result = request_json(
+                  token_urls[version],
+                  {
+                      "grant_type": "client_credentials",
+                      "client_id": os.environ["AMAZON_CREDENTIAL_ID"],
+                      "client_secret": os.environ["AMAZON_CREDENTIAL_SECRET"],
+                      "scope": "creatorsapi::default",
+                  },
+              )
+              token = result.get("access_token")
+              if not token:
+                  raise RuntimeError("Amazon authentication response did not include an access token.")
+              return token
+
+          def resolve_asin(short_url):
+              # First inspect the supplied URL itself. Some valid Amazon links use
+              # /clp/<ASIN> and may reject automated redirect requests.
+              supplied = urllib.parse.urlparse(short_url)
+              supplied_host = (supplied.hostname or "").lower()
+              if supplied_host == "amazon.com" or supplied_host.endswith(".amazon.com"):
+                  direct_match = re.search(
+                      r"/(?:dp|clp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?]|$)",
+                      supplied.path,
+                      re.I,
+                  )
+                  if direct_match:
+                      return direct_match.group(1).upper(), ""
+
+              req = urllib.request.Request(
+                  short_url,
+                  headers={"User-Agent": "Mozilla/5.0 (compatible; MenoHelloSymptomProductChecker/1.0)"},
+              )
+              with urllib.request.urlopen(req, timeout=25) as response:
+                  final_url = response.geturl()
+              parsed = urllib.parse.urlparse(final_url)
+              host = (parsed.hostname or "").lower()
+              if not (host == "amazon.com" or host.endswith(".amazon.com")):
+                  return None, "Link did not resolve to an Amazon.com page."
+              match = re.search(
+                  r"/(?:dp|clp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?]|$)",
+                  parsed.path,
+                  re.I,
+              )
+              if not match:
+                  return None, "Amazon link did not resolve to a recognizable product page."
+              return match.group(1).upper(), ""
+
+          def read_sheet():
+              csv_url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv&gid=0"
+              req = urllib.request.Request(csv_url, headers={"User-Agent": "MenoHello-Symptom-Products-Price-Updater/1.0"})
+              with urllib.request.urlopen(req, timeout=35) as response:
+                  csv_text = response.read().decode("utf-8-sig")
+              reader = csv.DictReader(io.StringIO(csv_text))
+              if not reader.fieldnames:
+                  raise RuntimeError("The Google Sheet returned no column headers.")
+              return reader.fieldnames, list(reader)
+
+          def column(headers, aliases):
+              normalized = {re.sub(r"[^a-z0-9]", "", h.lower()): h for h in headers}
+              for alias in aliases:
+                  key = re.sub(r"[^a-z0-9]", "", alias.lower())
+                  if key in normalized:
+                      return normalized[key]
+              return None
+
+          def extract_price(item):
+              listings = item.get("offersV2", {}).get("listings", [])
+              for listing in listings:
+                  money = listing.get("price", {}).get("money", {})
+                  amount = money.get("amount")
+                  if amount is not None:
+                      try:
+                          return float(amount)
+                      except (TypeError, ValueError):
+                          pass
+                  display = money.get("displayAmount", "")
+                  match = re.search(r"([0-9][0-9,]*\.?[0-9]*)", str(display))
+                  if match:
+                      return float(match.group(1).replace(",", ""))
+              return None
+
+          def availability(item):
+              return [
+                  str(listing.get("availability", {}).get("type", "")).upper()
+                  for listing in item.get("offersV2", {}).get("listings", [])
+                  if listing.get("availability", {}).get("type")
+              ]
+
+          headers, rows = read_sheet()
+          name_col = column(headers, ["Product Name", "ProductName", "Name"])
+          url_col = column(headers, ["Amazon Link", "AmazonLink", "Product URL", "Product Link", "URL", "Link"])
+          asin_col = column(headers, ["ASIN", "Amazon ASIN"])
+          if not name_col or not url_col:
+              raise RuntimeError("Could not identify product name and Amazon link columns.")
+          if not asin_col:
+              raise RuntimeError("Could not find the ASIN column. Add a column with the header ASIN.")
+
+          products = []
+          for row_number, row in enumerate(rows, start=2):
+              name = (row.get(name_col) or "").strip()
+              url = (row.get(url_col) or "").strip()
+              asin = (row.get(asin_col) or "").strip().upper()
+              if name and url:
+                  products.append({"row": row_number, "name": name, "url": url, "asin": asin})
+
+          if LIMIT > 0:
+              products = products[:LIMIT]
+          if not products:
+              raise SystemExit("No products with names and Amazon links were found.")
+
+          print("Mode: " + ("DRY RUN — no Google Sheet writes" if DRY_RUN else "LIVE — updates will be written"))
+          print(f"Products selected: {len(products)}")
+
+          token = get_access_token()
+          auth_headers = {"Authorization": f"Bearer {token}", "x-marketplace": MARKETPLACE}
+
+          resolved = []
+          updates = []
+          for product in products:
+              # A saved ASIN is authoritative and avoids unnecessary short-link redirects.
+              if product["asin"]:
+                  resolved.append(product)
+                  print(f"ASIN FOUND | row {product['row']} | {product['name']} | {product['asin']}")
+                  continue
+              try:
+                  asin, link_note = resolve_asin(product["url"])
+                  if not asin:
+                      print(f"REVIEW | row {product['row']} | {product['name']} | {link_note}")
+                      updates.append({"url": product["url"], "asin": "", "status": "Review", "note": link_note})
+                      continue
+                  product["asin"] = asin
+                  resolved.append(product)
+                  print(f"ASIN RESOLVED | row {product['row']} | {product['name']} | {asin}")
+              except Exception as exc:
+                  note = f"Could not verify Amazon link ({type(exc).__name__}); needs manual review."
+                  print(f"REVIEW | row {product['row']} | {product['name']} | {note}")
+                  updates.append({"url": product["url"], "asin": "", "status": "Review", "note": note})
+
+          for start in range(0, len(resolved), 10):
+              batch = resolved[start:start + 10]
+              batch_number = start // 10 + 1
+              print(f"\nAmazon API batch {batch_number}:")
+              for product in batch:
+                  print(f"  REQUESTED | row {product['row']} | {product['name']} | ASIN {product['asin']}")
+              result = request_json(
+                  "https://creatorsapi.amazon/catalog/v1/getItems",
+                  {
+                      "itemIds": [p["asin"] for p in batch],
+                      "itemIdType": "ASIN",
+                      "partnerTag": PARTNER_TAG,
+                      "marketplace": MARKETPLACE,
+                      "resources": [
+                          "itemInfo.title",
+                          "offersV2.listings.availability",
+                          "offersV2.listings.price",
+                      ],
+                  },
+                  auth_headers,
+              )
+
+              container = result.get("itemResults") or result.get("itemsResult") or {}
+              returned_items = container.get("items", [])
+              by_asin = {str(item.get("asin", "")).upper(): item for item in returned_items}
+
+              errors = result.get("errors", [])
+              if errors:
+                  for error in errors:
+                      # Preserve the complete diagnostic fields so an item-specific
+                      # error can be matched to its ASIN on the next review.
+                      print("AMAZON API ERROR | batch " + str(batch_number) + " | " + json.dumps(error, sort_keys=True))
+              else:
+                  print(f"Amazon API batch {batch_number}: no item-level errors.")
+
+              for product in batch:
+                  item = by_asin.get(product["asin"])
+                  if not item:
+                      note = (
+                          "Amazon Creators API did not return this ASIN. "
+                          + ("An item-level error occurred in this 10-product batch; " if errors else "")
+                          + "No price was changed; needs manual review."
+                      )
+                      print(f"REVIEW | row {product['row']} | {product['name']} | ASIN {product['asin']} | {note}")
+                      updates.append({"url": product["url"], "asin": product["asin"], "status": "Review", "note": note})
+                      continue
+
+                  title = item.get("itemInfo", {}).get("title", {}).get("displayValue", product["name"])
+                  price = extract_price(item)
+                  availability_values = availability(item)
+
+                  if price is not None:
+                      note = f"Amazon product found: {title}"
+                      print(f"ACTIVE | row {product['row']} | {product['name']} | price {price:.2f}")
+                      updates.append({"url": product["url"], "asin": product["asin"], "price": price, "status": "Active", "note": note})
+                  elif availability_values and all(v in {"OUTOFSTOCK", "UNAVAILABLE", "UNKNOWN"} for v in availability_values):
+                      note = "No current offer price; product appears unavailable or out of stock. Existing sheet price retained; manual review recommended."
+                      print(f"REVIEW | row {product['row']} | {product['name']} | unavailable; existing price retained")
+                      updates.append({"url": product["url"], "asin": product["asin"], "status": "Review", "note": note})
+                  else:
+                      note = "Amazon returned the product but no offer price; flagged for review. Existing sheet price retained."
+                      print(f"REVIEW | row {product['row']} | {product['name']} | no offer price")
+                      updates.append({"url": product["url"], "asin": product["asin"], "status": "Review", "note": note})
+
+              time.sleep(1)
+
+          print(f"Prepared {len(updates)} sheet update(s).")
+          if DRY_RUN:
+              print("DRY RUN complete. No data was sent to Google Sheets.")
+              raise SystemExit(0)
+
+          web_app_url = os.environ.get("GOOGLE_SHEETS_WEB_APP_URL", "")
+          web_app_secret = os.environ.get("GOOGLE_SHEETS_WEB_APP_SECRET", "")
+          if not web_app_url or not web_app_secret:
+              raise SystemExit("Missing Google Sheets web app GitHub secrets.")
+
+          total_updated = 0
+          for start in range(0, len(updates), 25):
+              payload = {"secret": web_app_secret, "updates": updates[start:start + 25]}
+              response = request_json(web_app_url, payload, method="POST")
+              if not response.get("success"):
+                  raise RuntimeError("Google Sheets endpoint rejected an update batch: " + str(response.get("error", "unknown error")))
+              total_updated += int(response.get("updated", 0))
+              print(f"Google Sheets batch saved: {response.get('updated', 0)} row(s); unmatched links: {response.get('linksNotFound', 0)}")
+
+          print(f"Completed. Google Sheets rows matched and updated: {total_updated}.")
+          PY
