@@ -293,13 +293,45 @@ jobs:
               raise SystemExit("Missing Google Sheets web app GitHub secrets.")
 
           total_updated = 0
+          total_not_found = 0
           for start in range(0, len(updates), 25):
               payload = {"secret": web_app_secret, "updates": updates[start:start + 25]}
               response = request_json(web_app_url, payload, method="POST")
               if not response.get("success"):
                   raise RuntimeError("Google Sheets endpoint rejected an update batch: " + str(response.get("error", "unknown error")))
-              total_updated += int(response.get("updated", 0))
-              print(f"Google Sheets batch saved: {response.get('updated', 0)} row(s); unmatched links: {response.get('linksNotFound', 0)}")
+              batch_updated = int(response.get("updated", 0))
+              batch_not_found = int(response.get("linksNotFound", 0))
+              total_updated += batch_updated
+              total_not_found += batch_not_found
+              print(f"Google Sheets batch saved: {batch_updated} row(s); unmatched links: {batch_not_found}")
 
-          print(f"Completed. Google Sheets rows matched and updated: {total_updated}.")
+          price_updated = sum(
+              1 for item in updates
+              if item.get("price") is not None and item.get("price") != ""
+          )
+          review_count = sum(
+              1 for item in updates
+              if str(item.get("status", "")).strip().lower() == "review"
+          )
+          summary = {
+              "database": "Symptom Products",
+              "productsChecked": len(products),
+              "pricesUpdated": price_updated,
+              "reviewCount": review_count,
+              "rowsUpdated": total_updated,
+              "unmatchedRows": total_not_found,
+              "dryRun": False
+          }
+
+          print(f"Completed. Products checked: {len(products)}; prices updated: {price_updated}; flagged for Review: {review_count}; rows updated: {total_updated}; unmatched rows: {total_not_found}.")
+
+          # Send the completion email only after all sheet batches have succeeded.
+          email_response = request_json(
+              web_app_url,
+              {"secret": web_app_secret, "action": "sendSummary", "summary": summary},
+              method="POST"
+          )
+          if not email_response.get("success"):
+              raise RuntimeError("Google Sheets update succeeded, but the completion email could not be sent: " + str(email_response.get("error", "unknown error")))
+          print("Completion summary email sent.")
           PY
