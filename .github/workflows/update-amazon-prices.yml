@@ -127,13 +127,41 @@ jobs:
 
           def read_sheet():
               csv_url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv&gid=0"
-              req = urllib.request.Request(csv_url, headers={"User-Agent": "MenoHello-Symptom-Products-Price-Updater/1.0"})
+              req = urllib.request.Request(csv_url, headers={"User-Agent": "MenoHello-Price-Updater/1.0"})
               with urllib.request.urlopen(req, timeout=35) as response:
                   csv_text = response.read().decode("utf-8-sig")
-              reader = csv.DictReader(io.StringIO(csv_text))
-              if not reader.fieldnames:
-                  raise RuntimeError("The Google Sheet returned no column headers.")
-              return reader.fieldnames, list(reader)
+
+              csv_rows = list(csv.reader(io.StringIO(csv_text)))
+              if not csv_rows:
+                  raise RuntimeError("The Google Sheet returned no rows.")
+
+              def normalize_header(value):
+                  return re.sub(r"[^a-z0-9]", "", str(value).strip().lower())
+
+              name_aliases = {"productname", "name"}
+              url_aliases = {"amazonlink", "producturl", "productlink", "url", "link"}
+              header_index = None
+              for index, candidate in enumerate(csv_rows[:20]):
+                  normalized = {normalize_header(cell) for cell in candidate}
+                  if normalized.intersection(name_aliases) and normalized.intersection(url_aliases):
+                      header_index = index
+                      break
+
+              if header_index is None:
+                  preview = [" | ".join(row[:12]) for row in csv_rows[:8]]
+                  raise RuntimeError(
+                      "Could not find a header row containing both a product-name column "
+                      "and an Amazon-link column in the first 20 rows. First rows returned: "
+                      + repr(preview)
+                  )
+
+              headers = [cell.strip() for cell in csv_rows[header_index]]
+              data = []
+              for raw_row in csv_rows[header_index + 1:]:
+                  if len(raw_row) < len(headers):
+                      raw_row += [""] * (len(headers) - len(raw_row))
+                  data.append(dict(zip(headers, raw_row)))
+              return headers, data, header_index + 1
 
           def column(headers, aliases):
               normalized = {re.sub(r"[^a-z0-9]", "", h.lower()): h for h in headers}
@@ -166,7 +194,7 @@ jobs:
                   if listing.get("availability", {}).get("type")
               ]
 
-          headers, rows = read_sheet()
+          headers, rows, header_sheet_row = read_sheet()
           name_col = column(headers, ["Product Name", "ProductName", "Name"])
           url_col = column(headers, ["Amazon Link", "AmazonLink", "Product URL", "Product Link", "URL", "Link"])
           asin_col = column(headers, ["ASIN", "Amazon ASIN"])
@@ -176,7 +204,7 @@ jobs:
               raise RuntimeError("Could not find the ASIN column. Add a column with the header ASIN.")
 
           products = []
-          for row_number, row in enumerate(rows, start=2):
+          for row_number, row in enumerate(rows, start=header_sheet_row + 1):
               name = (row.get(name_col) or "").strip()
               url = (row.get(url_col) or "").strip()
               asin = (row.get(asin_col) or "").strip().upper()
