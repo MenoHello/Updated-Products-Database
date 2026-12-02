@@ -72,10 +72,38 @@ jobs:
                   request_headers["Content-Type"] = "application/json"
               if headers:
                   request_headers.update(headers)
-              req = urllib.request.Request(url, data=data, headers=request_headers, method=method)
-              with urllib.request.urlopen(req, timeout=35) as response:
-                  raw = response.read().decode("utf-8")
-                  return json.loads(raw) if raw else {}
+
+              max_attempts = 7
+              for attempt in range(1, max_attempts + 1):
+                  req = urllib.request.Request(url, data=data, headers=request_headers, method=method)
+                  try:
+                      with urllib.request.urlopen(req, timeout=35) as response:
+                          raw = response.read().decode("utf-8")
+                          return json.loads(raw) if raw else {}
+                  except urllib.error.HTTPError as exc:
+                      error_body = exc.read().decode("utf-8", errors="replace")
+                      print(f"HTTP ERROR {exc.code} | URL: {url}")
+                      print(f"SERVER RESPONSE: {error_body[:4000]}")
+
+                      if exc.code not in (429, 500, 502, 503, 504) or attempt == max_attempts:
+                          raise
+
+                      wait_seconds = min(60, 5 * (2 ** (attempt - 1)))
+                      retry_after = exc.headers.get("Retry-After")
+                      try:
+                          if retry_after:
+                              wait_seconds = max(wait_seconds, int(retry_after))
+                      except (TypeError, ValueError):
+                          pass
+                      try:
+                          error_data = json.loads(error_body)
+                          server_wait = int(error_data.get("retryAfterSeconds", 0))
+                          wait_seconds = max(wait_seconds, server_wait)
+                      except (TypeError, ValueError, json.JSONDecodeError):
+                          pass
+
+                      print(f"Retrying request in {wait_seconds} seconds (attempt {attempt + 1} of {max_attempts}).")
+                      time.sleep(wait_seconds)
 
           def get_access_token():
               result = request_json(
@@ -171,6 +199,15 @@ jobs:
                       return normalized[key]
               return None
 
+          def extract_asin_from_url(url):
+              parsed = urllib.parse.urlparse(url)
+              host = (parsed.hostname or "").lower()
+              if host == "amazon.com" or host.endswith(".amazon.com"):
+                  match = re.search(r"/(?:dp|clp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?]|$)", parsed.path, re.I)
+                  if match:
+                      return match.group(1).upper()
+              return None
+
           def extract_price(item):
               listings = item.get("offersV2", {}).get("listings", [])
               for listing in listings:
@@ -198,6 +235,9 @@ jobs:
           name_col = column(headers, ["Product Name", "ProductName", "Name"])
           url_col = column(headers, ["Amazon Link", "AmazonLink", "Product URL", "Product Link", "URL", "Link"])
           asin_col = column(headers, ["ASIN", "Amazon ASIN"])
+          status_col = column(headers, ["Product Status", "Status"])
+          note_col = column(headers, ["Status Note", "Review Note"])
+          category_col = column(headers, ["Review Category", "Status Category"])
           if not name_col or not url_col:
               raise RuntimeError("Could not identify product name and Amazon link columns.")
           if not asin_col:
@@ -209,7 +249,12 @@ jobs:
               url = (row.get(url_col) or "").strip()
               asin = (row.get(asin_col) or "").strip().upper()
               if name and url:
-                  products.append({"row": row_number, "name": name, "url": url, "asin": asin})
+                  products.append({
+                      "row": row_number, "name": name, "url": url, "asin": asin,
+                      "previous_status": (row.get(status_col) or "").strip() if status_col else "",
+                      "previous_note": (row.get(note_col) or "").strip() if note_col else "",
+                      "previous_category": (row.get(category_col) or "").strip() if category_col else ""
+                  })
 
           if LIMIT > 0:
               products = products[:LIMIT]
@@ -225,16 +270,37 @@ jobs:
           resolved = []
           updates = []
           for product in products:
-              # A saved ASIN is authoritative and avoids unnecessary short-link redirects.
-              if product["asin"]:
-                  resolved.append(product)
-                  print(f"ASIN FOUND | row {product['row']} | {product['name']} | {product['asin']}")
+              # Amazon accepts 10-character ASINs, including 10-digit ISBNs.
+              # Invalid saved values must not be sent in an API batch; try the product link instead.
+              saved_asin = product["asin"]
+              link_asin = extract_asin_from_url(product["url"])
+
+              # A direct Amazon product URL identifies the selected variation.
+              # Never silently query a different saved ASIN when the two disagree.
+              if saved_asin and link_asin and saved_asin != link_asin:
+                  note = f"Spreadsheet ASIN {saved_asin} does not match the ASIN in the Amazon link ({link_asin}). Check the selected product variation."
+                  print(f"REVIEW | row {product['row']} | {product['name']} | {note}")
+                  updates.append({
+                      "url": product["url"], "asin": saved_asin, "status": "Review",
+                      "reviewCategory": "asin_link_mismatch", "note": note
+                  })
                   continue
+
+              if not saved_asin and link_asin:
+                  product["asin"] = link_asin
+                  saved_asin = link_asin
+
+              if saved_asin and re.fullmatch(r"(?:[0-9]{9}[0-9X]|[A-Z][A-Z0-9]{9})", saved_asin):
+                  resolved.append(product)
+                  print(f"ASIN FOUND | row {product['row']} | {product['name']} | {saved_asin}")
+                  continue
+              if saved_asin:
+                  print(f"INVALID SAVED ASIN | row {product['row']} | {product['name']} | {saved_asin} | trying Amazon link")
               try:
                   asin, link_note = resolve_asin(product["url"])
                   if not asin:
                       print(f"REVIEW | row {product['row']} | {product['name']} | {link_note}")
-                      updates.append({"url": product["url"], "asin": "", "status": "Review", "note": link_note})
+                      updates.append({"url": product["url"], "asin": "", "status": "Review", "reviewCategory": "link_unresolved", "note": link_note})
                       continue
                   product["asin"] = asin
                   resolved.append(product)
@@ -242,7 +308,7 @@ jobs:
               except Exception as exc:
                   note = f"Could not verify Amazon link ({type(exc).__name__}); needs manual review."
                   print(f"REVIEW | row {product['row']} | {product['name']} | {note}")
-                  updates.append({"url": product["url"], "asin": "", "status": "Review", "note": note})
+                  updates.append({"url": product["url"], "asin": "", "status": "Review", "reviewCategory": "link_unresolved", "note": note})
 
           for start in range(0, len(resolved), 10):
               batch = resolved[start:start + 10]
@@ -261,6 +327,7 @@ jobs:
                           "itemInfo.title",
                           "offersV2.listings.availability",
                           "offersV2.listings.price",
+                          "parentASIN",
                       ],
                   },
                   auth_headers,
@@ -282,13 +349,16 @@ jobs:
               for product in batch:
                   item = by_asin.get(product["asin"])
                   if not item:
-                      note = (
-                          "Amazon Creators API did not return this ASIN. "
-                          + ("An item-level error occurred in this 10-product batch; " if errors else "")
-                          + "No price was changed; needs manual review."
-                      )
+                      note = "Amazon Creators API did not return this ASIN in the GetItems response. No price was changed; needs manual review."
                       print(f"REVIEW | row {product['row']} | {product['name']} | ASIN {product['asin']} | {note}")
-                      updates.append({"url": product["url"], "asin": product["asin"], "status": "Review", "note": note})
+                      updates.append({"url": product["url"], "asin": product["asin"], "status": "Review", "reviewCategory": "not_returned", "note": note})
+                      continue
+
+                  parent_asin = str(item.get("parentASIN") or "").upper()
+                  if parent_asin and parent_asin == product["asin"]:
+                      note = "This ASIN is an Amazon variation parent, not a specific purchasable variation. Update the spreadsheet to the child ASIN for the selected color/size."
+                      print(f"REVIEW | row {product['row']} | {product['name']} | parent ASIN {product['asin']}")
+                      updates.append({"url": product["url"], "asin": product["asin"], "status": "Review", "reviewCategory": "parent_asin", "note": note})
                       continue
 
                   title = item.get("itemInfo", {}).get("title", {}).get("displayValue", product["name"])
@@ -298,19 +368,68 @@ jobs:
                   if price is not None:
                       note = f"Amazon product found: {title}"
                       print(f"ACTIVE | row {product['row']} | {product['name']} | price {price:.2f}")
-                      updates.append({"url": product["url"], "asin": product["asin"], "price": price, "status": "Active", "note": note})
+                      updates.append({"url": product["url"], "asin": product["asin"], "price": price, "status": "Active", "reviewCategory": "", "note": note})
                   elif availability_values and all(v in {"OUTOFSTOCK", "UNAVAILABLE", "UNKNOWN"} for v in availability_values):
                       note = "No current offer price; product appears unavailable or out of stock. Existing sheet price retained; manual review recommended."
                       print(f"REVIEW | row {product['row']} | {product['name']} | unavailable; existing price retained")
-                      updates.append({"url": product["url"], "asin": product["asin"], "status": "Review", "note": note})
+                      updates.append({"url": product["url"], "asin": product["asin"], "status": "Review", "reviewCategory": "unavailable", "note": note})
                   else:
                       note = "Amazon returned the product but no offer price; flagged for review. Existing sheet price retained."
                       print(f"REVIEW | row {product['row']} | {product['name']} | no offer price")
-                      updates.append({"url": product["url"], "asin": product["asin"], "status": "Review", "note": note})
+                      updates.append({"url": product["url"], "asin": product["asin"], "status": "Review", "reviewCategory": "no_offer_price", "note": note})
 
-              time.sleep(1)
+              time.sleep(3)
+
+          # Compare each result with the previous sheet state so recurring flags
+          # are not repeatedly presented as new work.
+          product_by_url = {p["url"]: p for p in products}
+          new_issues = []
+          continuing_issues = []
+          resolved_issues = []
+
+          def infer_previous_category(product):
+              category = product.get("previous_category", "")
+              if category:
+                  return category
+              note = (product.get("previous_note", "") or "").lower()
+              if "variation parent" in note or "parent asin" in note:
+                  return "parent_asin"
+              if "does not match the asin in the amazon link" in note:
+                  return "asin_link_mismatch"
+              if "did not return this asin" in note:
+                  return "not_returned"
+              if "could not verify amazon link" in note or "did not resolve" in note:
+                  return "link_unresolved"
+              if "unavailable or out of stock" in note:
+                  return "unavailable"
+              if "no offer price" in note:
+                  return "no_offer_price"
+              return ""
+
+          for update in updates:
+              product = product_by_url.get(update.get("url", ""))
+              if not product:
+                  continue
+              previous_review = product["previous_status"].lower() == "review"
+              current_review = str(update.get("status", "")).lower() == "review"
+              old_category = infer_previous_category(product)
+              new_category = update.get("reviewCategory", "")
+
+              if current_review:
+                  item = {
+                      "name": product["name"],
+                      "category": new_category,
+                      "note": update.get("note", "")
+                  }
+                  if previous_review and (not old_category or old_category == new_category):
+                      continuing_issues.append(item)
+                  else:
+                      new_issues.append(item)
+              elif previous_review and str(update.get("status", "")).lower() == "active":
+                  resolved_issues.append({"name": product["name"], "previousCategory": old_category})
 
           print(f"Prepared {len(updates)} sheet update(s).")
+          print(f"NEW review issues: {len(new_issues)} | CONTINUING: {len(continuing_issues)} | RESOLVED: {len(resolved_issues)}")
           if DRY_RUN:
               print("DRY RUN complete. No data was sent to Google Sheets.")
               raise SystemExit(0)
@@ -346,6 +465,11 @@ jobs:
               "productsChecked": len(products),
               "pricesUpdated": price_updated,
               "reviewCount": review_count,
+              "newIssueCount": len(new_issues),
+              "continuingIssueCount": len(continuing_issues),
+              "resolvedIssueCount": len(resolved_issues),
+              "newIssues": new_issues,
+              "resolvedIssues": resolved_issues,
               "rowsUpdated": total_updated,
               "unmatchedRows": total_not_found,
               "dryRun": False
