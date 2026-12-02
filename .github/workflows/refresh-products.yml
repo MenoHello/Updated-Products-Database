@@ -35,9 +35,32 @@ jobs:
           with urllib.request.urlopen(request, timeout=30) as response:
               csv_text = response.read().decode("utf-8-sig")
 
+          csv_rows = list(csv.reader(io.StringIO(csv_text)))
+          if not csv_rows:
+              raise RuntimeError("The Google Sheet returned no rows.")
+
+          def normalize_header(value):
+              return re.sub(r"[^a-z0-9]", "", str(value).strip().lower())
+
+          name_aliases = {"productname", "name", "product"}
+          header_index = None
+          for index, candidate in enumerate(csv_rows[:20]):
+              normalized = {normalize_header(cell) for cell in candidate}
+              if normalized.intersection(name_aliases):
+                  header_index = index
+                  break
+
+          if header_index is None:
+              preview = [" | ".join(row[:12]) for row in csv_rows[:8]]
+              raise RuntimeError(
+                  "Could not identify the product-name column in the first 20 rows. "
+                  "Rows returned: " + repr(preview)
+              )
+
           reader = csv.DictReader(io.StringIO(csv_text))
-          if not reader.fieldnames:
-              raise RuntimeError("The Google Sheet returned no column headers.")
+          reader.fieldnames = csv_rows[header_index]
+          for _ in range(header_index + 1):
+              next(reader, None)
 
           headers = [h.strip().lower() for h in reader.fieldnames]
           def find_column(exact_matches, partial_matches=None):
@@ -88,7 +111,7 @@ jobs:
                   return default
 
           products = []
-          for row_number, row in enumerate(reader, start=2):
+          for row_number, row in enumerate(reader, start=header_index + 2):
               name = value(row, name_col)
               if not name:
                   continue
